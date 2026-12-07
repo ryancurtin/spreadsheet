@@ -2,7 +2,7 @@ defmodule Spreadsheet.MixProject do
   use Mix.Project
 
   @github_url "https://github.com/ryancurtin/spreadsheet"
-  @version "0.4.11"
+  @version "0.7.1"
 
   def project do
     [
@@ -12,7 +12,10 @@ defmodule Spreadsheet.MixProject do
       start_permanent: Mix.env() == :prod,
       description: description(),
       package: package(),
-      deps: deps()
+      docs: docs(),
+      deps: deps(),
+      # The fixture generator is a script, not a test file.
+      test_ignore_filters: [&String.starts_with?(&1, "test/fixtures/")]
     ]
   end
 
@@ -24,12 +27,10 @@ defmodule Spreadsheet.MixProject do
 
   defp deps do
     [
-      {:rustler_precompiled, "~> 0.8.1"},
-      {:rustler, ">= 0.0.0", runtime: false, optional: true},
+      {:rustler_precompiled, "~> 0.10"},
+      {:rustler, ">= 0.0.0", optional: true},
       {:ex_doc, ">= 0.0.0", only: :dev, runtime: false},
-      {:igniter, "~> 0.5", only: [:dev, :test]},
-      {:credo, "~> 1.4", only: [:dev, :test], runtime: false},
-      {:dialyxir, "~> 1.3", only: [:dev, :test], runtime: false}
+      {:credo, "~> 1.4", only: [:dev, :test], runtime: false}
     ]
   end
 
@@ -39,6 +40,7 @@ defmodule Spreadsheet.MixProject do
         "lib",
         "mix.exs",
         "README*",
+        "CHANGELOG*",
         "LICENSE*",
         "native/spreadsheet/.cargo",
         "native/spreadsheet/src",
@@ -47,7 +49,21 @@ defmodule Spreadsheet.MixProject do
       ],
       maintainers: ["Wilhelm H Kirschbaum"],
       licenses: ["MIT"],
-      links: %{"GitHub" => @github_url}
+      links: %{
+        "GitHub" => @github_url,
+        "Changelog" => "#{@github_url}/blob/main/CHANGELOG.md"
+      }
+    ]
+  end
+
+  defp docs do
+    [
+      main: "Spreadsheet",
+      source_url: @github_url,
+      source_ref: "v#{@version}",
+      extras: ["CHANGELOG.md"],
+      # The changelog names removed and internal functions on purpose.
+      skip_undefined_reference_warnings_on: ["CHANGELOG.md"]
     ]
   end
 

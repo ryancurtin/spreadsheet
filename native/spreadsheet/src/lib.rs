@@ -1,171 +1,90 @@
-use calamine::{open_workbook_auto, open_workbook_auto_from_rs, Data, Reader, SheetVisible};
-use rustler::{Binary, NifTaggedEnum};
-use std::io::Cursor;
+mod budget;
+mod cell;
+mod encode;
+mod error;
+mod format;
+mod prescan;
+mod sheet;
+mod workbook;
 
-fn filter_sheet_names_by_visibility(
-    sheet_names: &[String],
-    sheets_metadata: &[calamine::Sheet],
-    show_hidden: bool,
-) -> Vec<String> {
-    if show_hidden {
-        sheet_names.to_owned()
-    } else {
-        // Filter out hidden sheets using metadata
-        sheets_metadata
-            .iter()
-            .filter(|sheet| sheet.visible == SheetVisible::Visible)
-            .map(|sheet| sheet.name.clone())
-            .collect()
-    }
+use budget::Budget;
+use error::Error;
+use rustler::{Encoder, Env, Term};
+use std::any::Any;
+use std::panic::{self, AssertUnwindSafe};
+use workbook::Source;
+
+/// Lists sheet names, in workbook order.
+///
+/// `max_cells` (`nil` for no limit) applies here too: .xls and .ods workbooks
+/// are fully decoded when opened.
+#[rustler::nif(schedule = "DirtyCpu")]
+fn sheet_names(
+    source: Source,
+    include_hidden: bool,
+    max_cells: Option<u64>,
+) -> Result<Vec<String>, String> {
+    guard(|| {
+        let workbook = workbook::open(&source, &Budget::new(max_cells))?;
+        Ok(workbook::sheet_names(&workbook, include_hidden))
+    })
 }
 
-#[rustler::nif]
-fn sheet_names_from_binary(content: Binary, show_hidden: bool) -> Result<Vec<String>, String> {
-    let cursor = Cursor::new(content.as_slice());
-
-    match open_workbook_auto_from_rs(cursor) {
-        Ok(workbook) => {
-            let sheet_names = workbook.sheet_names();
-            let sheets_metadata = workbook.sheets_metadata();
-            Ok(filter_sheet_names_by_visibility(
-                &sheet_names,
-                sheets_metadata,
-                show_hidden,
-            ))
-        }
-        Err(e) => Err(e.to_string()),
-    }
-}
-
-#[rustler::nif]
-fn sheet_names_from_path(path: &str, show_hidden: bool) -> Result<Vec<String>, String> {
-    match open_workbook_auto(path) {
-        Ok(workbook) => {
-            let sheet_names = workbook.sheet_names();
-            let sheets_metadata = workbook.sheets_metadata();
-            Ok(filter_sheet_names_by_visibility(
-                &sheet_names,
-                sheets_metadata,
-                show_hidden,
-            ))
-        }
-        Err(e) => Err(e.to_string()),
-    }
-}
-
-#[rustler::nif]
-fn parse_from_path(path: &str, sheet_name: &str) -> Result<Vec<Vec<ColumnData>>, String> {
-    let result = open_workbook_auto(path);
-
-    match result {
-        Ok(mut workbook) => workbook
-            .worksheet_range(sheet_name)
-            .map_err(|e| e.to_string())
-            .map(|range| {
-                range
-                    .rows()
-                    .map(|row| row.iter().map(extract_column).collect::<Vec<_>>())
-                    .collect()
-            }),
-        Err(e) => Err(e.to_string()),
-    }
-}
-
-#[rustler::nif]
-fn parse_from_binary(content: Binary, sheet_name: &str) -> Result<Vec<Vec<ColumnData>>, String> {
-    let result = open_workbook_auto_from_rs(Cursor::new(content.as_slice()));
-
-    match result {
-        Ok(mut workbook) => workbook
-            .worksheet_range(sheet_name)
-            .map_err(|e| e.to_string())
-            .map(|range| {
-                range
-                    .rows()
-                    .map(|row| row.iter().map(extract_column).collect::<Vec<_>>())
-                    .collect()
-            }),
-        Err(e) => Err(e.to_string()),
-    }
-}
-
-#[rustler::nif]
-fn parse_from_path_with_range(
-    path: &str,
-    sheet_name: &str,
-) -> Result<(usize, usize, Vec<Vec<ColumnData>>), String> {
-    let result = open_workbook_auto(path);
-
-    match result {
-        Ok(mut workbook) => workbook
-            .worksheet_range(sheet_name)
-            .map_err(|e| e.to_string())
-            .map(|range| {
-                let start = range.start().unwrap_or((0, 0));
-                let rows = range
-                    .rows()
-                    .map(|row| row.iter().map(extract_column).collect::<Vec<_>>())
-                    .collect();
-                (start.0 as usize, start.1 as usize, rows)
-            }),
-        Err(e) => Err(e.to_string()),
-    }
-}
-
-#[rustler::nif]
-fn parse_from_binary_with_range(
-    content: Binary,
-    sheet_name: &str,
-) -> Result<(usize, usize, Vec<Vec<ColumnData>>), String> {
-    let result = open_workbook_auto_from_rs(Cursor::new(content.as_slice()));
-
-    match result {
-        Ok(mut workbook) => workbook
-            .worksheet_range(sheet_name)
-            .map_err(|e| e.to_string())
-            .map(|range| {
-                let start = range.start().unwrap_or((0, 0));
-                let rows = range
-                    .rows()
-                    .map(|row| row.iter().map(extract_column).collect::<Vec<_>>())
-                    .collect();
-                (start.0 as usize, start.1 as usize, rows)
-            }),
-        Err(e) => Err(e.to_string()),
-    }
-}
-
-#[derive(NifTaggedEnum)]
-enum ColumnData {
-    Int(i64),
-    Float(f64),
-    String(String),
-    Bool(bool),
-    DateTime(String),
-    DateTimeIso(String),
-    DurationIso(String),
-    Error(String),
-    Empty,
-}
-
-fn extract_column(cell: &Data) -> ColumnData {
-    match cell {
-        Data::Int(val) => ColumnData::Int(*val),
-        Data::Float(val) => ColumnData::Float(*val),
-        Data::String(val) => ColumnData::String(val.to_string()),
-        Data::Bool(val) => ColumnData::Bool(*val),
-        Data::DateTime(val) => {
-            if let Some(ndt) = val.as_datetime() {
-                ColumnData::DateTime(ndt.format("%Y-%m-%dT%H:%M:%S").to_string())
-            } else {
-                ColumnData::DateTime("Invalid DateTime".to_string())
+/// Parses one sheet (`sheet` is a name) into rows, or every sheet (`sheet` is
+/// `nil`) into `[{name, rows}]`. Cells are encoded straight into their final
+/// Elixir values. `max_cells` bounds the rows × columns of every sheet the
+/// call builds, together, counted from A1 or, with `anchor: :data`, from the
+/// first non-empty row and column; a sheet that does not fit is rejected
+/// before its rows are built.
+///
+/// Runs on a dirty CPU scheduler: path reads are a small part of the work next
+/// to decompression and XML/BIFF decoding, so one scheduler type fits both
+/// sources.
+#[rustler::nif(schedule = "DirtyCpu")]
+fn parse<'a>(
+    env: Env<'a>,
+    source: Source,
+    sheet: Option<String>,
+    include_hidden: bool,
+    max_cells: Option<u64>,
+    anchor: sheet::Anchor,
+) -> Result<Term<'a>, String> {
+    guard(|| {
+        let mut budget = Budget::new(max_cells);
+        let mut workbook = workbook::open(&source, &budget)?;
+        match sheet {
+            Some(name) => sheet::read_sheet(env, &mut workbook, &name, &mut budget, anchor),
+            None => {
+                let sheets = workbook::sheet_names(&workbook, include_hidden)
+                    .into_iter()
+                    .map(|name| {
+                        let rows =
+                            sheet::read_sheet(env, &mut workbook, &name, &mut budget, anchor)?;
+                        Ok((name, rows))
+                    })
+                    .collect::<Result<Vec<_>, Error>>()?;
+                Ok(sheets.encode(env))
             }
         }
-        Data::DateTimeIso(val) => ColumnData::DateTimeIso(val.to_string()),
-        Data::DurationIso(val) => ColumnData::DurationIso(val.to_string()),
-        Data::Error(val) => ColumnData::Error(val.to_string()),
-        Data::Empty => ColumnData::Empty,
-    }
+    })
+}
+
+/// Runs a NIF body, turning errors into their messages. calamine panics on
+/// some malformed files (e.g. truncated formula operands in .xls); those are
+/// reported like any other unreadable file instead of raising an opaque
+/// `:nif_panicked` error.
+fn guard<T>(body: impl FnOnce() -> Result<T, Error>) -> Result<T, String> {
+    panic::catch_unwind(AssertUnwindSafe(body))
+        .unwrap_or_else(|payload| Err(Error::Panic(panic_message(&*payload).to_string())))
+        .map_err(|error| error.to_string())
+}
+
+fn panic_message(payload: &(dyn Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("the reader panicked")
 }
 
 rustler::init!("Elixir.Spreadsheet.Calamine");

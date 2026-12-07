@@ -1,40 +1,69 @@
 defmodule Spreadsheet do
-  @moduledoc """
-  A fast, memory-efficient Elixir library for parsing spreadsheet files.
+  @external_resource readme = Path.join([__DIR__, "..", "README.md"])
 
-  This library provides a simple API for working with Excel (.xlsx, .xls) and
-  LibreOffice (.ods) files. It's powered by Rust and Calamine for high-performance
-  parsing.
-
-  ## Features
-
-  - Fast performance with native Rust implementation
-  - Support for multiple formats: .xls, .xla, .xlsx, .xlsm, .xlam, .xlsb, and .ods
-  - Memory efficient parsing from file paths or binary content
-  - Sheet management with support for hidden sheets
-  - Smart type handling with automatic date and number conversion
-  """
+  @moduledoc readme
+             |> File.read!()
+             |> String.split("<!-- MDOC !-->")
+             |> Enum.fetch!(1)
 
   alias Spreadsheet.Calamine
 
-  @doc """
-  Returns a list of sheet names from a spreadsheet file or binary content.
+  @default_max_cells 50_000_000
 
-  Supports Excel (.xlsx, .xls) and LibreOffice (.ods) file formats.
+  # Accepted by both `parse/2` and `sheet_names/2`, so one options list can
+  # be passed to either (`sheet_names/2` ignores `:sheet` and `:anchor`).
+  @allowed_options [:format, :hidden, :sheet, :max_cells, :anchor]
+
+  # `parse_with_range/2` always names one sheet and anchors at its data, so
+  # `:hidden` and `:anchor` do not apply.
+  @parse_with_range_options [:format, :sheet, :max_cells]
+
+  # The NIF takes an unsigned 64-bit limit, or nil for no limit.
+  @max_u64 18_446_744_073_709_551_615
+
+  @typedoc """
+  A cell value: `nil`, a float, a string, a boolean, a `NaiveDateTime`, a
+  `Time`, a `Duration`, or `{:error, code}` for a formula error. See
+  "Data Types" in the module documentation.
+  """
+  @type cell ::
+          nil
+          | float()
+          | String.t()
+          | boolean()
+          | NaiveDateTime.t()
+          | Time.t()
+          | Duration.t()
+          | {:error, String.t()}
+
+  @typedoc "A sheet's rows, anchored at A1 and padded with `nil`."
+  @type rows :: [[cell()]]
+
+  @doc """
+  Returns the names of the sheets in a spreadsheet, in workbook order.
 
   ## Options
 
-    * `:format` - Specifies the input format. Either `:filename` (default) or `:binary`.
-    * `:hidden` - When `false`, excludes hidden sheets. Defaults to `true`.
+    * `:format` - `:filename` (default) when the first argument is a path, or
+      `:binary` when it is the file's content.
+    * `:hidden` - when `false`, excludes hidden and very hidden sheets.
+      Defaults to `true` (`nil` also means the default).
+    * `:sheet` and `:anchor` - accepted and ignored, so the same options can
+      be passed to `parse/2` and `sheet_names/2`.
+    * `:max_cells` - the cell budget of the call, or `:infinity`. Defaults to
+      `#{@default_max_cells}`. Listing sheets only reads cells for .xls and
+      .ods files, which are decoded in full when opened: every sheet's rows ×
+      columns, counted from A1, must fit in the budget together. Other
+      formats are not affected here. See `parse/2`.
+
+  Returns `{:error, reason}` when the file cannot be read or parsed, and
+  raises `ArgumentError` for unknown or invalid options. With duplicate
+  options, the first one wins.
 
   ## Examples
 
       # From a file path (default)
       Spreadsheet.sheet_names("workbook.xlsx")
-      {:ok, ["Sheet1", "Sheet2"]}
-
-      # From a file path (explicit)
-      Spreadsheet.sheet_names("workbook.xlsx", format: :filename)
       {:ok, ["Sheet1", "Sheet2"]}
 
       # From binary content
@@ -48,43 +77,56 @@ defmodule Spreadsheet do
 
   """
   @spec sheet_names(binary(), keyword()) ::
-          {:ok, list(String.t())} | {:error, String.t()}
-  def sheet_names(path_or_content, opts \\ []) when is_binary(path_or_content) and is_list(opts) do
-    format = Keyword.get(opts, :format, :filename)
-    include_hidden = Keyword.get(opts, :hidden, true)
+          {:ok, [String.t()]} | {:error, String.t()}
+  def sheet_names(path_or_content, opts \\ [])
+      when is_binary(path_or_content) and is_list(opts) do
+    validate_option_keys!(opts)
+    include_hidden = hidden_option!(opts)
+    max_cells = max_cells_option!(opts)
 
-    case format do
-      :filename ->
-        Calamine.sheet_names_from_path(path_or_content, include_hidden)
-
-      :binary ->
-        Calamine.sheet_names_from_binary(path_or_content, include_hidden)
-
-      other ->
-        {:error, "Invalid format option: #{inspect(other)}. Expected :filename or :binary"}
+    with {:ok, source} <- source(path_or_content, format_option(opts)) do
+      Calamine.sheet_names(source, include_hidden, max_cells)
     end
   end
 
   @doc """
-  Parses a specific sheet or all sheets from a spreadsheet file or binary content.
+  Parses one sheet, or every sheet, of a spreadsheet.
 
-  When called without the `:sheet` option, parses all sheets and returns
-  a list of tuples containing `{sheet_name, sheet_data}`.
+  With the `:sheet` option, returns that sheet's rows. Without it (or with
+  `sheet: nil`), returns `{sheet_name, rows}` tuples for every sheet in
+  workbook order.
 
-  When called with the `:sheet` option, parses only the specified sheet and
-  returns its data as a list of lists.
-
-  Returns the sheet data as a list of lists, where each inner list represents a row.
-  The first row typically contains headers.
-
-  Dates are automatically parsed to `NaiveDateTime` when possible, and empty cells
-  are converted to `nil`.
+  Rows are lists of cells anchored at A1: row 0 is spreadsheet row 1 and
+  column 0 is column A, with leading empty rows and columns padded with `nil`.
+  With `anchor: :data` they start at the first non-empty row and column
+  instead. See "Data Types" in the module documentation for the value of each
+  cell.
 
   ## Options
 
-    * `:sheet` - The name of the sheet to parse. If not provided, parses all sheets.
-    * `:format` - Specifies the input format. Either `:filename` (default) or `:binary`.
-    * `:hidden` - When `false`, excludes hidden sheets from all-sheets parsing. Defaults to `true`.
+    * `:sheet` - the name of the sheet to parse. Defaults to `nil` (all
+      sheets).
+    * `:format` - `:filename` (default) when the first argument is a path, or
+      `:binary` when it is the file's content.
+    * `:hidden` - when `false`, excludes hidden and very hidden sheets from
+      all-sheets parsing. Defaults to `true` (`nil` also means the default).
+      Ignored, and not validated, when `:sheet` is given: naming a sheet
+      always parses it.
+    * `:max_cells` - the cell budget of the call, or `:infinity`. Defaults to
+      `#{@default_max_cells}`. Each sheet parsed costs its rows × columns,
+      counted from A1, and the sheets of one call must fit in the budget
+      together (1,048,576 rows × 47 columns fits the default). A sheet that
+      does not fit returns an error before it is expanded. .xls and .ods
+      files are decoded in full when opened, so for them every sheet of the
+      workbook counts, even when one sheet is requested.
+    * `:anchor` - `:a1` (default) anchors rows at A1. `:data` drops the
+      leading empty rows and columns, so row 0 and column 0 are the first
+      that hold a value; each sheet then costs only that rectangle from
+      `:max_cells`.
+
+  Returns `{:error, reason}` when the file cannot be read or parsed, the sheet
+  does not exist or the sheets exceed `:max_cells`, and raises `ArgumentError`
+  for unknown or invalid options. With duplicate options, the first one wins.
 
   ## Examples
 
@@ -108,69 +150,33 @@ defmodule Spreadsheet do
         ]}
       ]}
 
-      # Parse all sheets from binary content
+      # Parse all visible sheets from binary content
       content = File.read!("sales.xlsx")
-      Spreadsheet.parse(content, format: :binary)
-      {:ok, [
-        {"Q1 Data", [...]},
-        {"Q2 Data", [...]}
-      ]}
+      Spreadsheet.parse(content, format: :binary, hidden: false)
+      {:ok, [{"Q1 Data", [...]}, {"Q2 Data", [...]}]}
 
-      # Parse all sheets excluding hidden ones
-      Spreadsheet.parse("sales.xlsx", hidden: false)
-      {:ok, [{"Visible Sheet", [...]}]}
-
-      # Parse specific sheet from binary
-      Spreadsheet.parse(content, sheet: "Q1 Data", format: :binary)
+      # Allow a larger sheet
+      Spreadsheet.parse("big.xlsx", sheet: "Data", max_cells: 100_000_000)
       {:ok, [[...]]}
+
+      # Start at the data, wherever it begins (here C3)
+      Spreadsheet.parse("offset.xlsx", sheet: "Data", anchor: :data)
+      {:ok, [["name", "value"], ["a", 1.0]]}
 
   """
   @spec parse(binary(), keyword()) ::
-          {:ok, list() | list({String.t(), list()})} | {:error, binary()}
-  def parse(path_or_content, opts \\ []) when is_binary(path_or_content) and is_list(opts) do
-    sheet_name = Keyword.get(opts, :sheet)
-    format = Keyword.get(opts, :format, :filename)
+          {:ok, rows() | [{String.t(), rows()}]} | {:error, String.t()}
+  def parse(path_or_content, opts \\ [])
+      when is_binary(path_or_content) and is_list(opts) do
+    validate_option_keys!(opts)
+    sheet = sheet_option!(opts)
+    # Naming a sheet always parses it, so :hidden is not read then.
+    include_hidden = if is_nil(sheet), do: hidden_option!(opts), else: true
+    max_cells = max_cells_option!(opts)
+    anchor = anchor_option!(opts)
 
-    if sheet_name do
-      # Parse specific sheet
-      result =
-        case format do
-          :filename ->
-            Calamine.parse_from_path(path_or_content, sheet_name)
-
-          :binary ->
-            Calamine.parse_from_binary(path_or_content, sheet_name)
-
-          other ->
-            {:error, "Invalid format option: #{inspect(other)}. Expected :filename or :binary"}
-        end
-
-      case result do
-        {:ok, rows} -> {:ok, parse_rows(rows)}
-        other -> other
-      end
-    else
-      # Parse all sheets
-      include_hidden = Keyword.get(opts, :hidden, true)
-
-      with {:ok, sheet_names} <-
-             sheet_names(path_or_content,
-               format: format,
-               hidden: include_hidden
-             ) do
-        results =
-          Enum.reduce_while(sheet_names, [], fn name, acc ->
-            case parse(path_or_content, sheet: name, format: format) do
-              {:ok, data} -> {:cont, [{name, data} | acc]}
-              {:error, _} = error -> {:halt, error}
-            end
-          end)
-
-        case results do
-          {:error, _} = error -> error
-          sheets -> {:ok, Enum.reverse(sheets)}
-        end
-      end
+    with {:ok, source} <- source(path_or_content, format_option(opts)) do
+      Calamine.parse(source, sheet, include_hidden, max_cells, anchor)
     end
   end
 
@@ -182,12 +188,14 @@ defmodule Spreadsheet do
   ## Options
 
     * `:hidden` - When `false`, excludes hidden sheets. Defaults to `true`.
+    * `:max_cells` - See `sheet_names/2`.
 
   """
   @deprecated "Use sheet_names/2 with format: :binary instead"
   @spec sheet_names_from_binary(binary(), keyword()) ::
-          {:ok, list(String.t())} | {:error, String.t()}
-  def sheet_names_from_binary(content, opts \\ []) when is_binary(content) and is_list(opts) do
+          {:ok, [String.t()]} | {:error, String.t()}
+  def sheet_names_from_binary(content, opts \\ [])
+      when is_binary(content) and is_list(opts) do
     sheet_names(content, Keyword.put(opts, :format, :binary))
   end
 
@@ -196,83 +204,172 @@ defmodule Spreadsheet do
 
   This function is deprecated. Use `parse/2` with `sheet:` and `format: :binary` options instead.
 
-  Returns the sheet data as a list of lists, where each inner list represents a row.
-
-  Dates are automatically parsed to `NaiveDateTime` when possible, and empty cells
-  are converted to `nil`.
-
+  Returns the sheet's rows, as `parse/2` does.
   """
   @deprecated "Use parse/2 with sheet: and format: :binary options instead"
   @spec parse_from_binary(binary(), binary()) ::
-          {:ok, list()} | {:error, String.t()}
+          {:ok, rows()} | {:error, String.t()}
   def parse_from_binary(content, sheet_name) do
     parse(content, sheet: sheet_name, format: :binary)
   end
 
   @doc """
-  Parses a specific sheet and returns the data along with the range start offset.
+  Parses a specific sheet and returns its rows with the position they start at.
 
-  This function is useful when you need to know the absolute cell coordinates
-  of the parsed data. Calamine trims leading empty rows and columns, so the
-  returned `start_row` and `start_col` tell you where the data actually begins
-  in the spreadsheet (0-indexed).
+  Calamine trims leading empty rows and columns from a sheet. This function
+  returns the row and column where the trimmed data begins, both 0-indexed, so
+  the rows can be mapped back to their absolute cell coordinates.
+
+  The rows are the same ones `parse/2` returns with `anchor: :data`: they start
+  at the first non-empty row and column rather than being padded to A1.
 
   Returns `{:ok, {start_row, start_col, rows}}` or `{:error, reason}`.
 
   ## Options
 
-    * `:sheet` - The name of the sheet to parse (required).
-    * `:format` - Specifies the input format. Either `:filename` (default) or `:binary`.
+    * `:sheet` - the name of the sheet to parse (required).
+    * `:format` - `:filename` (default) when the first argument is a path, or
+      `:binary` when it is the file's content.
+    * `:max_cells` - the cell budget of the call, or `:infinity`. See
+      `parse/2`. The sheet is read anchored at A1, so the budget counts its
+      rows × columns from A1 even though the returned rows start at the data.
+
+  Raises `ArgumentError` for unknown or invalid options, including a missing
+  `:sheet`.
 
   ## Examples
 
       Spreadsheet.parse_with_range("sales.xlsx", sheet: "Q1 Data")
-      {:ok, {0, 2, [
+      {:ok, {2, 1, [
         ["Product", "Sales", "Date"],
         ["Widget A", 1500.0, ~N[2024-01-15 00:00:00]]
       ]}}
+
   """
   @spec parse_with_range(binary(), keyword()) ::
-          {:ok, {non_neg_integer(), non_neg_integer(), list()}} | {:error, binary()}
-  def parse_with_range(path_or_content, opts \\ []) when is_binary(path_or_content) and is_list(opts) do
-    sheet_name = Keyword.fetch!(opts, :sheet)
-    format = Keyword.get(opts, :format, :filename)
+          {:ok, {non_neg_integer(), non_neg_integer(), rows()}}
+          | {:error, String.t()}
+  def parse_with_range(path_or_content, opts \\ [])
+      when is_binary(path_or_content) and is_list(opts) do
+    validate_option_keys!(opts, @parse_with_range_options)
+    sheet = sheet_option!(opts)
+    max_cells = max_cells_option!(opts)
 
-    result =
-      case format do
-        :filename ->
-          Calamine.parse_from_path_with_range(path_or_content, sheet_name)
+    if is_nil(sheet) do
+      raise ArgumentError, "expected :sheet to be a sheet name, got: nil"
+    end
 
-        :binary ->
-          Calamine.parse_from_binary_with_range(path_or_content, sheet_name)
+    # Reading with `:a1` keeps the rows' absolute positions, from which the
+    # data's start and the rows anchored at it are both derived.
+    with {:ok, source} <- source(path_or_content, format_option(opts)),
+         {:ok, rows} <- Calamine.parse(source, sheet, true, max_cells, :a1) do
+      {:ok, rows_with_offset(rows)}
+    end
+  end
+
+  # The first non-empty row and column of rows anchored at A1, and the rows
+  # dropped to start there, as `anchor: :data` and the NIF's range origin do.
+  defp rows_with_offset(rows) do
+    case Enum.find_index(rows, fn row -> Enum.any?(row, &(not is_nil(&1))) end) do
+      nil ->
+        {0, 0, []}
+
+      start_row ->
+        data_rows = Enum.drop(rows, start_row)
+
+        start_col =
+          data_rows
+          |> Enum.map(&Enum.find_index(&1, fn cell -> not is_nil(cell) end))
+          |> Enum.reject(&is_nil/1)
+          |> Enum.min(fn -> 0 end)
+
+        {start_row, start_col, Enum.map(data_rows, &Enum.drop(&1, start_col))}
+    end
+  end
+
+  # An invalid `:format` is reported as an error tuple rather than raised, as
+  # it always has been.
+  defp source(path, :filename), do: {:ok, {:path, path}}
+  defp source(content, :binary), do: {:ok, {:binary, content}}
+
+  defp source(_path_or_content, other),
+    do:
+      {:error,
+       "Invalid format option: #{inspect(other)}. Expected :filename or :binary"}
+
+  # Options are read with `Keyword.get/3`, so with duplicate keys the first one
+  # wins, as it always has. Only keys that no function accepts raise.
+  defp validate_option_keys!(opts, allowed \\ @allowed_options) do
+    unknown =
+      opts
+      |> Enum.map(fn
+        {key, _value} when is_atom(key) ->
+          key
 
         other ->
-          {:error, "Invalid format option: #{inspect(other)}. Expected :filename or :binary"}
-      end
+          raise ArgumentError,
+                "expected options to be a keyword list, got: #{inspect(other)} in #{inspect(opts)}"
+      end)
+      |> Enum.reject(&(&1 in allowed))
+      |> Enum.uniq()
 
-    case result do
-      {:ok, {start_row, start_col, rows}} ->
-        {:ok, {start_row, start_col, parse_rows(rows)}}
+    if unknown != [] do
+      raise ArgumentError,
+            "unknown keys #{inspect(unknown)} in #{inspect(opts)}, " <>
+              "the allowed keys are: #{inspect(allowed)}"
+    end
+  end
+
+  defp format_option(opts), do: Keyword.get(opts, :format, :filename)
+
+  defp sheet_option!(opts) do
+    case Keyword.get(opts, :sheet) do
+      sheet when is_binary(sheet) or is_nil(sheet) ->
+        sheet
 
       other ->
-        other
+        raise ArgumentError,
+              "expected :sheet to be a string (or nil for all sheets), got: #{inspect(other)}"
     end
   end
 
-  defp parse_rows(rows) do
-    for row <- rows do
-      for col <- row, do: parse_col(col)
+  # `nil` means the default, like `sheet: nil`.
+  defp hidden_option!(opts) do
+    case Keyword.get(opts, :hidden) do
+      nil ->
+        true
+
+      hidden when is_boolean(hidden) ->
+        hidden
+
+      other ->
+        raise ArgumentError,
+              "expected :hidden to be a boolean, got: #{inspect(other)}"
     end
   end
 
-  defp parse_col(:empty), do: nil
+  defp anchor_option!(opts) do
+    case Keyword.get(opts, :anchor, :a1) do
+      anchor when anchor in [:a1, :data] ->
+        anchor
 
-  defp parse_col({:date_time, val}) do
-    case NaiveDateTime.from_iso8601(val) do
-      {:ok, dt} -> dt
-      _ -> val
+      other ->
+        raise ArgumentError,
+              "expected :anchor to be :a1 or :data, got: #{inspect(other)}"
     end
   end
 
-  defp parse_col({_, val}), do: val
+  defp max_cells_option!(opts) do
+    case Keyword.get(opts, :max_cells, @default_max_cells) do
+      :infinity ->
+        nil
+
+      max_cells when is_integer(max_cells) and max_cells > 0 ->
+        min(max_cells, @max_u64)
+
+      other ->
+        raise ArgumentError,
+              "expected :max_cells to be a positive integer or :infinity, got: #{inspect(other)}"
+    end
+  end
 end
