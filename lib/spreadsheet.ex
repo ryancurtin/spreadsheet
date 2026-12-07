@@ -14,6 +14,10 @@ defmodule Spreadsheet do
   # be passed to either (`sheet_names/2` ignores `:sheet` and `:anchor`).
   @allowed_options [:format, :hidden, :sheet, :max_cells, :anchor]
 
+  # `parse_with_range/2` always names one sheet and anchors at its data, so
+  # `:hidden` and `:anchor` do not apply.
+  @parse_with_range_options [:format, :sheet, :max_cells]
+
   # The NIF takes an unsigned 64-bit limit, or nil for no limit.
   @max_u64 18_446_744_073_709_551_615
 
@@ -209,6 +213,80 @@ defmodule Spreadsheet do
     parse(content, sheet: sheet_name, format: :binary)
   end
 
+  @doc """
+  Parses a specific sheet and returns its rows with the position they start at.
+
+  Calamine trims leading empty rows and columns from a sheet. This function
+  returns the row and column where the trimmed data begins, both 0-indexed, so
+  the rows can be mapped back to their absolute cell coordinates.
+
+  The rows are the same ones `parse/2` returns with `anchor: :data`: they start
+  at the first non-empty row and column rather than being padded to A1.
+
+  Returns `{:ok, {start_row, start_col, rows}}` or `{:error, reason}`.
+
+  ## Options
+
+    * `:sheet` - the name of the sheet to parse (required).
+    * `:format` - `:filename` (default) when the first argument is a path, or
+      `:binary` when it is the file's content.
+    * `:max_cells` - the cell budget of the call, or `:infinity`. See
+      `parse/2`. The sheet is read anchored at A1, so the budget counts its
+      rows × columns from A1 even though the returned rows start at the data.
+
+  Raises `ArgumentError` for unknown or invalid options, including a missing
+  `:sheet`.
+
+  ## Examples
+
+      Spreadsheet.parse_with_range("sales.xlsx", sheet: "Q1 Data")
+      {:ok, {2, 1, [
+        ["Product", "Sales", "Date"],
+        ["Widget A", 1500.0, ~N[2024-01-15 00:00:00]]
+      ]}}
+
+  """
+  @spec parse_with_range(binary(), keyword()) ::
+          {:ok, {non_neg_integer(), non_neg_integer(), rows()}}
+          | {:error, String.t()}
+  def parse_with_range(path_or_content, opts \\ [])
+      when is_binary(path_or_content) and is_list(opts) do
+    validate_option_keys!(opts, @parse_with_range_options)
+    sheet = sheet_option!(opts)
+    max_cells = max_cells_option!(opts)
+
+    if is_nil(sheet) do
+      raise ArgumentError, "expected :sheet to be a sheet name, got: nil"
+    end
+
+    # Reading with `:a1` keeps the rows' absolute positions, from which the
+    # data's start and the rows anchored at it are both derived.
+    with {:ok, source} <- source(path_or_content, format_option(opts)),
+         {:ok, rows} <- Calamine.parse(source, sheet, true, max_cells, :a1) do
+      {:ok, rows_with_offset(rows)}
+    end
+  end
+
+  # The first non-empty row and column of rows anchored at A1, and the rows
+  # dropped to start there, as `anchor: :data` and the NIF's range origin do.
+  defp rows_with_offset(rows) do
+    case Enum.find_index(rows, fn row -> Enum.any?(row, &(not is_nil(&1))) end) do
+      nil ->
+        {0, 0, []}
+
+      start_row ->
+        data_rows = Enum.drop(rows, start_row)
+
+        start_col =
+          data_rows
+          |> Enum.map(&Enum.find_index(&1, fn cell -> not is_nil(cell) end))
+          |> Enum.reject(&is_nil/1)
+          |> Enum.min(fn -> 0 end)
+
+        {start_row, start_col, Enum.map(data_rows, &Enum.drop(&1, start_col))}
+    end
+  end
+
   # An invalid `:format` is reported as an error tuple rather than raised, as
   # it always has been.
   defp source(path, :filename), do: {:ok, {:path, path}}
@@ -221,7 +299,7 @@ defmodule Spreadsheet do
 
   # Options are read with `Keyword.get/3`, so with duplicate keys the first one
   # wins, as it always has. Only keys that no function accepts raise.
-  defp validate_option_keys!(opts) do
+  defp validate_option_keys!(opts, allowed \\ @allowed_options) do
     unknown =
       opts
       |> Enum.map(fn
@@ -232,13 +310,13 @@ defmodule Spreadsheet do
           raise ArgumentError,
                 "expected options to be a keyword list, got: #{inspect(other)} in #{inspect(opts)}"
       end)
-      |> Enum.reject(&(&1 in @allowed_options))
+      |> Enum.reject(&(&1 in allowed))
       |> Enum.uniq()
 
     if unknown != [] do
       raise ArgumentError,
             "unknown keys #{inspect(unknown)} in #{inspect(opts)}, " <>
-              "the allowed keys are: #{inspect(@allowed_options)}"
+              "the allowed keys are: #{inspect(allowed)}"
     end
   end
 

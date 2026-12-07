@@ -4,7 +4,10 @@ defmodule Spreadsheet.Calamine do
   config = Mix.Project.config()
 
   version = config[:version]
-  github_url = config[:package][:links]["GitHub"]
+
+  # This fork adds Elixir code only, so it loads the precompiled NIFs published
+  # by upstream. Point this at the fork if native code ever diverges.
+  nif_github_url = "https://github.com/wkirschbaum/spreadsheet"
 
   # These targets and nif versions should correspond to the
   # .github/workflows/release.yml file.
@@ -27,7 +30,7 @@ defmodule Spreadsheet.Calamine do
   use RustlerPrecompiled,
     otp_app: :spreadsheet,
     crate: "spreadsheet",
-    base_url: "#{github_url}/releases/download/v#{version}",
+    base_url: "#{nif_github_url}/releases/download/v#{version}",
     version: version,
     targets: targets,
     nif_versions: nif_versions

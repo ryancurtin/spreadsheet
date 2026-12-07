@@ -117,6 +117,27 @@ Empty sheets, chart sheets and other sheets without cells return `[]`. They are
 still listed by `sheet_names/2`. The exception is `.xls` chart sheets, which
 can carry the chart's data and return it as rows.
 
+### Parsing with Cell Offsets
+
+`parse_with_range/2` returns the same data-anchored rows as `anchor: :data`,
+together with the row and column they start at (both 0-indexed). This lets you
+map parsed cells back to their absolute position:
+
+```elixir
+iex> Spreadsheet.parse_with_range("offset.xlsx", sheet: "Offset")
+{:ok, {2, 2, [
+  ["name", "value", nil],
+  ["a", 1.0, nil],
+  [nil, nil, nil],
+  [nil, nil, true]
+]}}
+```
+
+Here the data starts at `C3`, so the first row is spreadsheet row 3 and the
+first column is column C. `:sheet` is required; `:format` and `:max_cells`
+work as in `parse/2`. The sheet is read anchored at A1, so `:max_cells` counts
+its rows × columns from A1.
+
 ### Data Types
 
 | Cell                                              | .xlsx, .xlsm, .xlam, .xlsb, .xls                            | .ods |
